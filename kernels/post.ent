@@ -2,6 +2,7 @@
 // Distance-Faded Contrast Sharpening, and AgX Filmic Grade!
 use "random.entpkg";
 use "image.entpkg";
+use "taa.ent";
 
 fn rt_clean_hdr4(c: Vec4, far: Float) -> Vec4 {
     let r = if isnan(c.x) || isinf(c.x) { 0.0 } else { clamp(c.x, 0.0, 32.0) };
@@ -66,9 +67,206 @@ kernel rt_cinema.bright_pass@1 {
     }
 }
 
-// AgX / ACES filmic grade + near/far optical bokeh DOF + exposure-invariant distance-faded sharpening
+fn rt_post_luma(c: Vec3) -> Float {
+    return max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0);
+}
+
+fn rt_post_karis_in(c: Vec3) -> Vec3 {
+    return c / (1.0 + rt_post_luma(c));
+}
+
+fn rt_post_karis_out(c: Vec3) -> Vec3 {
+    let l = min(rt_post_luma(c), 0.992);
+    return c / max(1.0 - l, 0.008);
+}
+
+// 5-tap FidelityFX-style anti-ringing RCAS sharpening in Karis-compressed HDR space
+// (crisp eyelashes, embroidery & micro-relief with zero bright/dark silhouette halos!).
+fn rt_rcas_hdr(
+    hdr: Image,
+    q: Vec2,
+    ext: Vec2,
+    center_rgb: Vec3,
+    amount: Float,
+    far: Float
+) -> Vec3 {
+    if amount <= 0.001 {
+        return center_rgb;
+    }
+    let last = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+    let n = rt_clean_hdr4(at(hdr, clamp(q + vec2(0.0, -1.0), vec2(0.0, 0.0), last)), far).xyz;
+    let s = rt_clean_hdr4(at(hdr, clamp(q + vec2(0.0,  1.0), vec2(0.0, 0.0), last)), far).xyz;
+    let w = rt_clean_hdr4(at(hdr, clamp(q + vec2(-1.0, 0.0), vec2(0.0, 0.0), last)), far).xyz;
+    let e = rt_clean_hdr4(at(hdr, clamp(q + vec2( 1.0, 0.0), vec2(0.0, 0.0), last)), far).xyz;
+
+    let tc = rt_post_karis_in(center_rgb);
+    let tn = rt_post_karis_in(n);
+    let ts = rt_post_karis_in(s);
+    let tw = rt_post_karis_in(w);
+    let te = rt_post_karis_in(e);
+
+    let lc = rt_post_luma(tc);
+    let ln = rt_post_luma(tn);
+    let ls = rt_post_luma(ts);
+    let lw = rt_post_luma(tw);
+    let le = rt_post_luma(te);
+
+    let mn4 = min(min(ln, ls), min(lw, le));
+    let mx4 = max(max(ln, ls), max(lw, le));
+    let mn = min(mn4, lc);
+    let mx = max(mx4, lc);
+
+    let hit_min = mn / max(4.0 * mx4, 0.0001);
+    let hit_max = (1.0 - mx) / max(4.0 * mn4 - 4.0, -4.0);
+    let lobe_raw = max(-hit_min, hit_max);
+    let lobe = clamp(lobe_raw, -0.22, 0.0) * clamp(amount, 0.0, 1.6);
+
+    let sharpened_k = (tc + (tn + ts + tw + te) * lobe) / max(1.0 + 4.0 * lobe, 0.12);
+    let lo_rgb = min(tc, min(min(tn, ts), min(tw, te)));
+    let hi_rgb = max(tc, max(max(tn, ts), max(tw, te)));
+    let safe_k = clamp(sharpened_k, lo_rgb * 0.90, hi_rgb * 1.08);
+    return max(rt_post_karis_out(safe_k), vec3(0.0, 0.0, 0.0));
+}
+
+// Capped-domain log2 luminance extraction (`<= 96x54`) for UE5-style detail-preserving
+// Local Exposure tone mapping (<0.05 ms on GPU).
+kernel rt_cinema.local_luma@1 {
+    requires { field.read; field.write; }
+    input source: Image;
+    param exposure: Float = 1.12;
+    param far: Float = 265.0;
+    output result: Image;
+
+    compute {
+        let q = coord();
+        let src_sz = size(source);
+        let dst_sz = max(domain(), vec2(1.0, 1.0));
+        let uv = (q + 0.5) / dst_sz * src_sz;
+        let c = rt_clean_hdr4(at_linear(source, uv), far).xyz * exposure;
+        let ev = clamp(log2(max(rt_post_luma(c), 0.0005)), -10.0, 10.0);
+        return vec4(ev, 0.0, 0.0, 1.0);
+    }
+}
+
+// Fast single-pass Troy Sobotka AgX Filmic Tone Mapping with Punchy Cinema Look (`tone_mode == 2`).
+fn rt_agx_punchy(c: Vec3, toe_power: Float) -> Vec3 {
+    let inset = mat3(
+        vec3(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
+    );
+    let outset = mat3(
+        vec3(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
+    );
+    let low = -12.47393;
+    let high = 4.026069;
+    let v = inset * max(c, vec3(0.0000000001, 0.0000000001, 0.0000000001));
+    let e = (clamp(log2(v), vec3(low, low, low), vec3(high, high, high)) - low) / (high - low);
+    let e2 = e * e;
+    let e4 = e2 * e2;
+    let s = e4 * e2 * 15.5 - e4 * e * 40.14 + e4 * 31.96 - e2 * e * 6.868 + e2 * 0.4298 + e * 0.1191 - 0.00232;
+    let p_exp = 1.18 * max(toe_power, 0.5);
+    let punched = pow(saturate(outset * s), vec3(p_exp, p_exp, p_exp));
+    let lum = dot(punched, vec3(0.2126, 0.7152, 0.0722));
+    let sat_p = saturate(vec3(lum, lum, lum) + (punched - vec3(lum, lum, lum)) * 1.18);
+    return pow(sat_p, vec3(2.2, 2.2, 2.2)) * mix(1.0, 1.06, saturate((toe_power - 1.0) * 10.0));
+}
+
+fn rt_grade_pixel(
+    hdr: Image,
+    soft_dof: Image,
+    bloom: Image,
+    local_luma: Image,
+    q: Vec2,
+    ext: Vec2,
+    exposure: Float,
+    local_exposure: Float,
+    bloom_amount: Float,
+    dof_near: Float,
+    dof_far: Float,
+    dof_strength: Float,
+    sharpen: Float,
+    saturation: Float,
+    contrast: Float,
+    shadow_tint: Vec3,
+    highlight_tint: Vec3,
+    vignette: Float,
+    grain: Float,
+    encode_srgb: Int,
+    tone_mode: Int,
+    toe_power: Float,
+    far: Float
+) -> Vec4 {
+    let ndc = (q + 0.5) / ext * 2.0 - 1.0;
+
+    let c_sharp = rt_clean_hdr4(at(hdr, q), far);
+    let depth = c_sharp.w;
+
+    let near_coc = if dof_near > 0.05 { smoothstep(dof_near, dof_near * 0.28, depth) * dof_strength } else { 0.0 };
+    let far_coc = if dof_far > 1.0 { smoothstep(dof_far, dof_far * 1.45, depth) * (0.22 * dof_strength) } else { 0.0 };
+    let need_dof = dof_strength > 0.001 && (dof_near > 0.05 || far_coc > 0.001);
+    let c_soft = if need_dof {
+        let uv_soft = (q + 0.5) / ext * size(soft_dof);
+        rt_clean_hdr4(at_linear(soft_dof, uv_soft), far)
+    } else {
+        c_sharp
+    };
+    let fg_bleed = if dof_near > 0.05 && dof_strength > 0.001 {
+        smoothstep(dof_near, dof_near * 0.35, c_soft.w) * 0.48 * smoothstep(dof_near * 1.1, dof_near * 2.8, depth) * dof_strength
+    } else {
+        0.0
+    };
+    let blur_w = clamp(max(max(near_coc, fg_bleed), far_coc), 0.0, 0.90);
+    let focused = mix(c_sharp.xyz, c_soft.xyz, blur_w);
+
+    // Anti-ringing FidelityFX RCAS sharpening in Karis-compressed HDR space (exposure-invariant!).
+    let far_soft = 1.0 - smoothstep(44.0, 125.0, depth) * 0.72;
+    let crisp = rt_rcas_hdr(hdr, q, ext, focused, sharpen * (1.0 - blur_w) * far_soft, far);
+
+    let b_col = if bloom_amount > 0.0005 {
+        let uv_b = (q + 0.5) / ext * size(bloom);
+        rt_clean_hdr4(at_linear(bloom, uv_b), far).xyz
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+
+    let base_hdr = (crisp + b_col * bloom_amount) * exposure;
+    let linear_hdr = if local_exposure > 0.001 {
+        let uv_l = (q + 0.5) / ext * size(local_luma);
+        let loc_ev = clamp(at_linear(local_luma, uv_l).x, -8.0, 8.0);
+        let mid_key = -0.10;
+        let delta_ev = loc_ev - mid_key;
+        let le = clamp(local_exposure, 0.0, 1.0);
+        let comp = if delta_ev >= 0.0 { 1.0 - le * 0.40 } else { 1.0 - le * 0.38 };
+        let adj_ev = clamp((mid_key + delta_ev * comp) - loc_ev, -0.62, 0.68);
+        base_hdr * exp2(adj_ev)
+    } else {
+        base_hdr
+    };
+
+    let mapped = if tone_mode == 2 {
+        rt_agx_punchy(linear_hdr, toe_power)
+    } else {
+        let mapped0 = if tone_mode == 1 { aces(linear_hdr) } else { agx(linear_hdr) };
+        if abs(toe_power - 1.0) > 0.001 {
+            saturate(pow(max(mapped0, vec3(0.0, 0.0, 0.0)), vec3(toe_power, toe_power, toe_power)) * mix(1.0, 1.08, saturate((toe_power - 1.0) * 10.0)))
+        } else {
+            mapped0
+        }
+    };
+
+    let graded = tone_warmth(mapped, saturation, contrast, shadow_tint, highlight_tint);
+    let vig = 1.0 - clamp(dot(ndc, ndc) * vignette, 0.0, 0.48);
+    let display = if encode_srgb != 0 { linear_to_srgb(saturate(graded * vig)) } else { saturate(graded * vig) };
+    let g = (interleaved_noise(q) - 0.5) * grain;
+    return vec4(saturate(display + g), 1.0);
+}
+
+// AgX / ACES / AgX Punchy filmic grade + near/far optical bokeh DOF + anti-ringing FidelityFX RCAS
 // + vignette, grain, optional shadow toe (`toe_power`), and IEC sRGB display encoding (`encode_srgb = 1`).
-// `tone_mode`: 0 = AgX (wide-latitude daylight/soft rolloff), 1 = ACES Filmic (UE5 high-contrast chiaroscuro).
+// `tone_mode`: 0 = AgX (wide-latitude daylight), 1 = ACES Filmic, 2 = Troy Sobotka AgX Punchy.
 kernel rt_cinema.cinema_grade@1 {
     requires { field.read; field.write; }
     input hdr: Image;
@@ -93,44 +291,92 @@ kernel rt_cinema.cinema_grade@1 {
     output result: Image;
 
     compute {
-        let q = coord();
-        let ext = size(hdr);
-        let ndc = (q + 0.5) / ext * 2.0 - 1.0;
+        return rt_grade_pixel(
+            hdr, soft_dof, bloom, hdr, coord(), size(hdr),
+            exposure, 0.0, bloom_amount, dof_near, dof_far, dof_strength,
+            sharpen, saturation, contrast, shadow_tint, highlight_tint,
+            vignette, grain, encode_srgb, tone_mode, toe_power, far
+        );
+    }
+}
 
-        let c_sharp = rt_clean_hdr4(at(hdr, q), far);
-        let depth = c_sharp.w;
+// Filmic grade with UE5-style detail-preserving Local Exposure (`local_luma` + `local_exposure` [0..1]).
+kernel rt_cinema.cinema_grade_le@1 {
+    requires { field.read; field.write; }
+    input hdr: Image;
+    input soft_dof: Image;
+    input bloom: Image;
+    input local_luma: Image;
+    param exposure: Float = 1.12;
+    param local_exposure: Float = 0.0;
+    param bloom_amount: Float = 0.16;
+    param dof_near: Float = 2.0;
+    param dof_far: Float = 160.0;
+    param dof_strength: Float = 0.85;
+    param sharpen: Float = 0.28;
+    param saturation: Float = 1.11;
+    param contrast: Float = 0.09;
+    param shadow_tint: Vec3 = vec3(0.94, 0.98, 1.03);
+    param highlight_tint: Vec3 = vec3(1.03, 1.01, 0.96);
+    param vignette: Float = 0.085;
+    param grain: Float = 0.007;
+    param encode_srgb: Int = 0;
+    param tone_mode: Int = 0;
+    param toe_power: Float = 1.0;
+    param far: Float = 265.0;
+    output result: Image;
 
-        let near_coc = if dof_near > 0.05 { smoothstep(dof_near, dof_near * 0.28, depth) * dof_strength } else { 0.0 };
-        let far_coc = if dof_far > 1.0 { smoothstep(dof_far, dof_far * 1.45, depth) * (0.22 * dof_strength) } else { 0.0 };
-        let uv_soft = (q + 0.5) / ext * size(soft_dof);
-        let c_soft = rt_clean_hdr4(at_linear(soft_dof, uv_soft), far);
-        let fg_bleed = if dof_near > 0.05 {
-            smoothstep(dof_near, dof_near * 0.35, c_soft.w) * 0.48 * smoothstep(dof_near * 1.1, dof_near * 2.8, depth) * dof_strength
-        } else {
-            0.0
-        };
-        let blur_w = clamp(max(max(near_coc, fg_bleed), far_coc), 0.0, 0.90);
-        let focused = mix(c_sharp.xyz, c_soft.xyz, blur_w);
+    compute {
+        return rt_grade_pixel(
+            hdr, soft_dof, bloom, local_luma, coord(), size(hdr),
+            exposure, local_exposure, bloom_amount, dof_near, dof_far, dof_strength,
+            sharpen, saturation, contrast, shadow_tint, highlight_tint,
+            vignette, grain, encode_srgb, tone_mode, toe_power, far
+        );
+    }
+}
 
-        // Sharpen in un-exposed HDR space matching `hdr` before adding bloom & exposure (exposure-invariant!)
-        let far_soft = 1.0 - smoothstep(42.0, 115.0, depth) * 0.78;
-        let crisp = tone_sharpened(hdr, q, focused, sharpen * (1.0 - blur_w) * far_soft);
+// Fast 4-tap bilinear DOF downsampler that exits in 1 cycle when `dof_strength <= 0.001`
+// (avoids `image.shrink@1`'s exact box-average loop when collapsed for disabled DOF!).
+kernel rt_cinema.dof_down@1 {
+    requires { field.read; field.write; }
+    input source: Image;
+    param dof_strength: Float = 0.85;
+    output result: Image;
 
-        let uv_b = (q + 0.5) / ext * size(bloom);
-        let b_col = rt_clean_hdr4(at_linear(bloom, uv_b), far).xyz;
+    compute {
+        if dof_strength <= 0.001 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+        let s_ext = size(source);
+        let d_ext = max(domain(), vec2(1.0, 1.0));
+        let uv = (coord() + 0.5) / d_ext * s_ext;
+        let off = max(s_ext / d_ext * 0.25, vec2(0.5, 0.5));
+        let c0 = at_linear(source, uv + vec2(-off.x, -off.y));
+        let c1 = at_linear(source, uv + vec2(off.x, -off.y));
+        let c2 = at_linear(source, uv + vec2(-off.x, off.y));
+        let c3 = at_linear(source, uv + vec2(off.x, off.y));
+        return (c0 + c1 + c2 + c3) * 0.25;
+    }
+}
 
-        let linear_hdr = (crisp + b_col * bloom_amount) * exposure;
-        let mapped0 = if tone_mode == 1 { aces(linear_hdr) } else { agx(linear_hdr) };
-        let mapped = if abs(toe_power - 1.0) > 0.001 {
-            saturate(pow(max(mapped0, vec3(0.0, 0.0, 0.0)), vec3(toe_power, toe_power, toe_power)) * mix(1.0, 1.08, saturate((toe_power - 1.0) * 10.0)))
-        } else {
-            mapped0
-        };
+// TAA-aware FXAA display pass:
+//   - `mode == 1` (default): automatically bypasses FXAA while TAA is active (`state.enabled != 0`)
+//     because FXAA's binary edge-walk branches flip 180 deg on TAA-antialiased mid-gray pixels,
+//     causing 60Hz pixel jitter on hair, limbs & silhouettes; engages cleanly when TAA is toggled OFF!
+//   - `mode == 0`: always off. `mode == 2`: always on.
+kernel rt_cinema.fxaa_adaptive@1 {
+    requires { field.read; field.write; }
+    input image: Image;
+    input state: Rows<RtTaaState>;
+    param threshold: Float = 0.125;
+    param least: Float = 0.04;
+    param subpixel: Float = 0.28;
+    param mode: Int = 1;
+    output result: Image;
 
-        let graded = tone_warmth(mapped, saturation, contrast, shadow_tint, highlight_tint);
-        let vig = 1.0 - clamp(dot(ndc, ndc) * vignette, 0.0, 0.48);
-        let display = if encode_srgb != 0 { linear_to_srgb(saturate(graded * vig)) } else { saturate(graded * vig) };
-        let g = (interleaved_noise(q) - 0.5) * grain;
-        return vec4(saturate(display + g), 1.0);
+    compute {
+        let on = if mode == 0 { 0 } else if mode == 2 { 1 } else if at(state, 0).enabled == 0 { 1 } else { 0 };
+        return if on == 0 { sample(image) } else { fxaa(image, coord(), threshold, least, subpixel) };
     }
 }

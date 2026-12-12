@@ -1,8 +1,10 @@
 //! Real-time hardware ray-tracing, SHADER_F16, HiDPI-adaptive, and zero-asset
-//! procedural PBR rendering building blocks: zero-flicker raster TAA, capped
-//! half-res f16 GTAO + contact shadows, multi-mesh `native.trace@2` shadow and
-//! gaze-probe helpers, auto-mipmapped 16x anisotropic procedural PBR textures,
-//! 3D world wavefront/weather effects, and drop-in AgX filmic post-processing.
+//! procedural PBR rendering building blocks: zero-flicker Catmull-Rom raster TAA,
+//! spatio-temporal f16 GTAO + contact shadows, multi-bounce Screen-Space Dynamic GI
+//! (`ssgi.esn`), Jimenez 2-pass Separable SSS (`sssss.esn`), multi-mesh `native.trace@2`
+//! soft sun shadows and gaze probes, auto-mipmapped 16x anisotropic PBR textures,
+//! 3D world wavefront/weather effects, and FidelityFX RCAS + UE5 Local Exposure +
+//! AgX / ACES / AgX Punchy filmic post-processing.
 package rt_cinema@1 { language = 1; ir = 1; }
 
 use "random.entpkg";

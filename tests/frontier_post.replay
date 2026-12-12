@@ -1,0 +1,16 @@
+# GPU verification for `rt_cinema.entpkg` v2.0 frontier stack:
+#   - Quarter-res Multi-Bounce SSGI (`graphs/ssgi.esn`)
+#   - 2-Pass Jimenez Separable SSS (`graphs/sssss.esn`)
+#   - Catmull-Rom Dynamic TAA + FidelityFX RCAS + UE5 Local Exposure + AgX Punchy (`tone_mode = 2`)
+scene frontier_post.esn
+window 640 360
+
+frame 0.00
+expect count ssgi.result = 7056
+expect count sss.result = 57600
+expect count finish.result = 57600
+
+frame 0.05 to 0.30 every 0.05
+expect taa_state.result[0].frame > 4
+expect finish.result[0].x > 0.08
+expect ssgi.result[0].w > 0.20

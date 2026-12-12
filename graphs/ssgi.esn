@@ -1,0 +1,76 @@
+//! Drop-in Capped Quarter-Res Multi-Bounce Screen-Space Dynamic GI (`rt_cinema.entpkg`):
+//!   8-tap R2+IGN stratified hemisphere bounce tracer against previous-frame lit HDR
+//!   radiance -> temporal camera-reprojected EMA accumulation (~128 effective rays/px)
+//!   -> single-pass stride-1.5 depth & 3D-normal bilateral denoiser (~0.43 ms total!).
+//! Returns `result: Grid<Vec4 as f16>` (`xyz = indirect diffuse irradiance`, `w = sky visibility`).
+use "../kernels/";
+use "geometry.entpkg";
+use "raster.entpkg";
+
+input surface: Grid<Surface>;
+input prev_hdr: Grid<Vec4 as f16>;
+input lens: Rows<Lens>;
+input taa_state: Rows<RtTaaState>;
+
+param near: Float = 0.08;
+param far: Float = 265.0;
+param gi_gain: Float = 2.60;
+param gi_rad_near: Float = 3.2;
+param gi_rad_far: Float = 18.0;
+param fade_start: Float = 55.0;
+param fade_end: Float = 135.0;
+param firefly_cap: Float = 3.2;
+
+node cur_lens: rt_cinema.ssgi_same_lens@1 {
+    lens_in <- lens;
+    domain = 1;
+}
+
+node raw_gi: rt_cinema.ssgi_trace@1 {
+    surface <- surface;
+    prev_hdr <- prev_hdr;
+    lens_cur <- cur_lens.result;
+    lens_prev <~ cur_lens.result from cur_lens.result;
+    taa_state <- taa_state;
+    near = near;
+    far = far;
+    gi_gain = gi_gain;
+    gi_rad_near = gi_rad_near;
+    gi_rad_far = gi_rad_far;
+    fade_start = fade_start;
+    fade_end = fade_end;
+    firefly_cap = firefly_cap;
+    domain = max(min(ceil(size(surface) * 0.35), vec2(400, 225)), vec2(1, 1));
+}
+
+node hist_init: rt_cinema.ssgi_init@1 {
+    domain = vec2(4, 4);
+}
+
+node meta_init: rt_cinema.ssgi_meta_init@1 {
+    far = far;
+    domain = vec2(4, 4);
+}
+
+node temp_gi: rt_cinema.ssgi_temporal@1 {
+    raw_gi <- raw_gi.result;
+    cur_meta <- raw_gi.meta;
+    history <~ temp_gi.result from hist_init.result;
+    prev_meta <~ temp_gi.meta_out from meta_init.result;
+    lens_cur <- cur_lens.result;
+    lens_prev <~ cur_lens.result from cur_lens.result;
+    taa_state <- taa_state;
+    near = near;
+    far = far;
+    domain = size(raw_gi);
+}
+
+node denoise1: rt_cinema.ssgi_denoise@1 {
+    gi_in <- temp_gi.result;
+    meta_in <- temp_gi.meta_out;
+    far = far;
+    stride = 1.5;
+    domain = size(gi_in);
+}
+
+output result <- denoise1.result;

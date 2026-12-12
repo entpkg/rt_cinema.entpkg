@@ -156,6 +156,9 @@ kernel rt_cinema.rt_shadow_rays@1 {
         }
 
         let dist = lens_distance(l, dir, s.depth, near, far);
+        if dist > max_shadow_dist {
+            return rt_invalid_ray();
+        }
         let world_pos = l.eye + dir * dist;
         let t = time();
         let su = rt_safe_norm(cross(vec3(0.0, 1.0, 0.0), sun), vec3(1.0, 0.0, 0.0));
@@ -166,7 +169,9 @@ kernel rt_cinema.rt_shadow_rays@1 {
         let a_d = n2 * 6.283185;
         let r_dir = normalize(sun + su * (cos(a_d) * r_d) + sv * (sin(a_d) * r_d));
 
-        let eps = clamp(0.045 + dist * 0.0018, 0.045, 0.35);
-        return TraceRay { origin: world_pos + n_geom * eps + sun * 0.04, tmin: 0.02, dir: r_dir, tmax: max_shadow_dist };
+        let eps = clamp(0.008 + dist * 0.0015, 0.008, 0.30);
+        let sun_eps = clamp(0.006 + dist * 0.0006, 0.006, 0.04);
+        let t_min = clamp(0.006 + dist * 0.0005, 0.006, 0.025);
+        return TraceRay { origin: world_pos + n_geom * eps + sun * sun_eps, tmin: t_min, dir: r_dir, tmax: max_shadow_dist };
     }
 }

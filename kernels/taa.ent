@@ -16,11 +16,16 @@ struct RtTaaState {
 struct RtTaaMoments {
     m1: Vec3;
     m2: Vec3;
+    d_min: Float;
+    d_max: Float;
 }
 
 struct RtTaaDynMoments {
     m1: Vec3;
     m2: Vec3;
+    d_min: Float;
+    d_max: Float;
+    closest_mot: Vec3;
     max_dyn: Float;
     max_react: Float;
 }
@@ -99,6 +104,54 @@ fn rt_ycocg_to_rgb(c: Vec3) -> Vec3 {
     return vec3(tmp + c.y, c.x + c.z, tmp - c.y);
 }
 
+// Fast 5-tap Jimenez Catmull-Rom bicubic history sampler operating in Karis tone-mapped
+// space (`c / (1 + luma)`): eliminates BOTH bilinear temporal smear AND negative-lobe
+// HDR specular ringing on gold filigree, lace, hair highlights, and silhouette edges!
+fn rt_sample_hist_karis(history: Image, prev_xy: Vec2, ext: Vec2, hist_raw: Vec4) -> Vec3 {
+    let fp = prev_xy - vec2(0.5, 0.5);
+    let tc = floor(fp);
+    let f = fp - tc;
+    let sub_off = min(abs(f.x - 0.5), abs(f.y - 0.5));
+    if sub_off >= 0.49 {
+        return rt_karis_in(max(hist_raw.xyz, vec3(0.0, 0.0, 0.0)));
+    }
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + vec2(1.0, 1.0);
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = vec2(1.0, 1.0) - w0 - w1 - w3;
+    let w12 = w1 + w2;
+    let hi_lim = max(ext - vec2(0.5, 0.5), vec2(0.5, 0.5));
+    let tc0 = clamp(tc - vec2(0.5, 0.5), vec2(0.5, 0.5), hi_lim);
+    let tc3 = clamp(tc + vec2(2.5, 2.5), vec2(0.5, 0.5), hi_lim);
+    let tc12 = clamp(tc + vec2(0.5, 0.5) + w2 / max(w12, vec2(0.0001, 0.0001)), vec2(0.5, 0.5), hi_lim);
+    let s_c = at_linear(history, tc12);
+    let s_l = at_linear(history, vec2(tc0.x, tc12.y));
+    let s_r = at_linear(history, vec2(tc3.x, tc12.y));
+    let s_t = at_linear(history, vec2(tc12.x, tc0.y));
+    let s_b = at_linear(history, vec2(tc12.x, tc3.y));
+    let z_lo = min(s_c.w, min(min(s_l.w, s_r.w), min(s_t.w, s_b.w)));
+    let z_hi = max(s_c.w, max(max(s_l.w, s_r.w), max(s_t.w, s_b.w)));
+    let z_flat = z_lo > 0.0 && (z_hi - z_lo) < max(0.35, s_c.w * 0.09);
+    if !z_flat {
+        return rt_karis_in(max(hist_raw.xyz, vec3(0.0, 0.0, 0.0)));
+    }
+    let kc = rt_karis_in(max(s_c.xyz, vec3(0.0, 0.0, 0.0)));
+    let kl = rt_karis_in(max(s_l.xyz, vec3(0.0, 0.0, 0.0)));
+    let kr = rt_karis_in(max(s_r.xyz, vec3(0.0, 0.0, 0.0)));
+    let kt = rt_karis_in(max(s_t.xyz, vec3(0.0, 0.0, 0.0)));
+    let kb = rt_karis_in(max(s_b.xyz, vec3(0.0, 0.0, 0.0)));
+    let wt_c = w12.x * w12.y;
+    let wt_l = w0.x * w12.y;
+    let wt_r = w3.x * w12.y;
+    let wt_t = w12.x * w0.y;
+    let wt_b = w12.x * w3.y;
+    let wt_sum = max(wt_c + wt_l + wt_r + wt_t + wt_b, 0.0001);
+    let cr_k = (kc * wt_c + kl * wt_l + kr * wt_r + kt * wt_t + kb * wt_b) / wt_sum;
+    return clamp(cr_k, vec3(0.0, 0.0, 0.0), vec3(0.992, 0.992, 0.992));
+}
+
 // Default constant cut ID (`0`) for scenes without instant camera/lighting cuts.
 kernel rt_cinema.cut_none@1 {
     requires { field.write; }
@@ -129,17 +182,19 @@ kernel rt_cinema.taa_step@1 {
     requires { field.read; field.write; input.read; }
     input previous: Rows<RtTaaState>;
     input cut_id: Rows<Int>;
-    param jitter_amp: Float = 0.68;
+    param jitter_amp: Float = 0.78;
     param toggle_key: Int = 84;
     output result: Rows<RtTaaState>;
 
     compute {
         let prev = at(previous, 0);
         let cur_cut = at(cut_id, 0);
-        let down = if toggle_key > 0 && key(toggle_key) { 1 } else { 0 };
+        let cmd_held = key(91);
+        let down = if !cmd_held && toggle_key > 0 && key(toggle_key) { 1 } else { 0 };
         let toggled = if down == 1 && prev.prev_key == 0 { 1 - prev.enabled } else { prev.enabled };
         let instant_cut = prev.prev_cut >= 0 && cur_cut != prev.prev_cut;
-        let next_frame = if instant_cut { 1 } else { prev.frame + 1 };
+        let toggled_changed = toggled != prev.enabled;
+        let next_frame = if instant_cut || toggled_changed { 1 } else { prev.frame + 1 };
         let next_jitter = if toggled != 0 && next_frame >= 2 {
             rt_halton_jitter(next_frame, jitter_amp)
         } else {
@@ -215,6 +270,10 @@ kernel rt_cinema.taa_resolve@1 {
         if abs(hist_ext.x - ext.x) > 0.5 || abs(hist_ext.y - ext.y) > 0.5 {
             return cur;
         }
+        // Converged still frame (`enabled == 2`): return exact history bit-for-bit so early cutoff sleeps post-processing!
+        if st.enabled == 2 {
+            return sample(history);
+        }
 
         let l_cur = at(lens_cur, 0);
         let l_prev = at(lens_prev, 0);
@@ -235,14 +294,27 @@ kernel rt_cinema.taa_resolve@1 {
         if hist_raw.w < 0.0 || isnan(hist_raw.x) || isnan(hist_raw.y) || isnan(hist_raw.z) {
             return cur;
         }
+        let hist_k = rt_sample_hist_karis(history, prev_proj.xy, ext, hist_raw);
 
-        let mom = loop 9 with acc = RtTaaMoments { m1: vec3(0.0, 0.0, 0.0), m2: vec3(0.0, 0.0, 0.0) } {
+        let mom = loop 9 with acc = RtTaaMoments {
+            m1: vec3(0.0, 0.0, 0.0),
+            m2: vec3(0.0, 0.0, 0.0),
+            d_min: far,
+            d_max: 0.0
+        } {
             let k = index();
             let ox = float((k % 3) - 1);
             let oy = float((k / 3) - 1);
             let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
-            let s_yc = rt_rgb_to_ycocg(rt_karis_in(max(at(current, nq).xyz, vec3(0.0, 0.0, 0.0))));
-            RtTaaMoments { m1: acc.m1 + s_yc, m2: acc.m2 + s_yc * s_yc }
+            let ns = at(current, nq);
+            let nd = clamp(ns.w, near, far);
+            let s_yc = rt_rgb_to_ycocg(rt_karis_in(max(ns.xyz, vec3(0.0, 0.0, 0.0))));
+            RtTaaMoments {
+                m1: acc.m1 + s_yc,
+                m2: acc.m2 + s_yc * s_yc,
+                d_min: min(acc.d_min, nd),
+                d_max: max(acc.d_max, nd)
+            }
         };
         let mean = mom.m1 / 9.0;
         let var = max(mom.m2 / 9.0 - mean * mean, vec3(0.0, 0.0, 0.0));
@@ -250,8 +322,10 @@ kernel rt_cinema.taa_resolve@1 {
 
         let motion_px = length(prev_proj.xy - (q + 0.5));
         let motion_f = smoothstep(0.18, 4.0, motion_px);
-        // Gate depth disocclusion strictly by real camera motion to avoid 60Hz far-silhouette strobing when still!
-        let depth_jump = abs(hist_raw.w - dist) / max(dist, 0.5);
+        // Compare history depth against the 3x3 depth envelope `[d_min, d_max]` so Halton
+        // sub-pixel jitter across crisp silhouettes NEVER triggers false 60Hz disocclusion!
+        let depth_outside = max(max(mom.d_min - hist_raw.w, hist_raw.w - mom.d_max), 0.0);
+        let depth_jump = depth_outside / max(dist, 0.5);
         let disocc = smoothstep(0.14, 0.36, depth_jump) * smoothstep(0.15, 1.25, motion_px);
 
         let box_gamma = mix(gamma_still, gamma_moving, motion_f);
@@ -259,7 +333,7 @@ kernel rt_cinema.taa_resolve@1 {
         let box_max = mean + sigma * box_gamma;
 
         let cur_yc = rt_rgb_to_ycocg(rt_karis_in(max(cur.xyz, vec3(0.0, 0.0, 0.0))));
-        let hist_yc = clamp(rt_rgb_to_ycocg(rt_karis_in(max(hist_raw.xyz, vec3(0.0, 0.0, 0.0)))), box_min, box_max);
+        let hist_yc = clamp(rt_rgb_to_ycocg(hist_k), box_min, box_max);
 
         let alpha = clamp(mix(alpha_still, alpha_moving, motion_f) + disocc * 0.60, alpha_still, 1.0);
         let blended = rt_ycocg_to_rgb(mix(hist_yc, cur_yc, alpha));
@@ -270,9 +344,8 @@ kernel rt_cinema.taa_resolve@1 {
 }
 
 // Dynamic-object-aware Halton TAA with exact world-space skinned motion vectors (`motion.xyz`),
-// reactive translucency/VFX mask (`motion.w`), and 3x3 silhouette velocity dilation!
-// Eliminates dark ghosting behind fast-swinging blades, hair, capes & animated characters while
-// keeping static world pixels locked at 0.000 px wobble.
+// reactive translucency/VFX mask (`motion.w`), 3x3 closest-depth silhouette velocity dilation,
+// Karis-space 5-tap Catmull-Rom history reprojection, and 3x3 depth-envelope disocclusion!
 kernel rt_cinema.taa_resolve_dynamic@1 {
     requires { field.read; field.write; }
     input current: Grid<Vec4 as f16>;
@@ -285,8 +358,8 @@ kernel rt_cinema.taa_resolve_dynamic@1 {
     param far: Float = 265.0;
     param alpha_still: Float = 0.085;
     param alpha_moving: Float = 0.36;
-    param gamma_still: Float = 1.65;
-    param gamma_moving: Float = 0.85;
+    param gamma_still: Float = 2.05;
+    param gamma_moving: Float = 0.90;
     output result: Image;
 
     compute {
@@ -302,17 +375,66 @@ kernel rt_cinema.taa_resolve_dynamic@1 {
         if abs(hist_ext.x - ext.x) > 0.5 || abs(hist_ext.y - ext.y) > 0.5 {
             return cur;
         }
+        // Converged still frame (`enabled == 2`): return exact history bit-for-bit so early cutoff sleeps post-processing!
+        if st.enabled == 2 {
+            return sample(history);
+        }
 
         let mot_sz = size(motion);
         let mq = clamp((q + 0.5) / ext * mot_sz - 0.5, vec2(0.0, 0.0), mot_sz - vec2(1.0, 1.0));
         let mot_c = at(motion, mq);
+        let dist = clamp(cur.w, near, far);
+
+        // Single-pass 3x3 YCoCg variance moments + 3x3 depth envelope `[d_min, d_max]`
+        // + closest-depth silhouette velocity dilation (ZERO extra texture loads!).
+        let mom = loop 9 with acc = RtTaaDynMoments {
+            m1: vec3(0.0, 0.0, 0.0),
+            m2: vec3(0.0, 0.0, 0.0),
+            d_min: far,
+            d_max: 0.0,
+            closest_mot: vec3(0.0, 0.0, 0.0),
+            max_dyn: 0.0,
+            max_react: 0.0
+        } {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let nmq = clamp((nq + 0.5) / ext * mot_sz - 0.5, vec2(0.0, 0.0), mot_sz - vec2(1.0, 1.0));
+            let ns = at(current, nq);
+            let nd = clamp(ns.w, near, far);
+            let mk = at(motion, nmq);
+            let s_yc = rt_rgb_to_ycocg(rt_karis_in(max(ns.xyz, vec3(0.0, 0.0, 0.0))));
+            let nearer = nd < acc.d_min;
+            RtTaaDynMoments {
+                m1: acc.m1 + s_yc,
+                m2: acc.m2 + s_yc * s_yc,
+                d_min: if nearer { nd } else { acc.d_min },
+                d_max: max(acc.d_max, nd),
+                closest_mot: if nearer { mk.xyz } else { acc.closest_mot },
+                max_dyn: max(acc.max_dyn, length(mk.xyz)),
+                max_react: max(acc.max_react, mk.w)
+            }
+        };
+        let mean = mom.m1 / 9.0;
+        let var = max(mom.m2 / 9.0 - mean * mean, vec3(0.0, 0.0, 0.0));
+        let sigma = vec3(sqrt(var.x), sqrt(var.y), sqrt(var.z));
+
+        // On silhouette fringes where this jittered frame hit background (`dist >> d_min`)
+        // while the history pixel was the moving foreground edge (`hist_here.w ~ d_min`),
+        // borrow `closest_mot` at `d_min` so hair/arm silhouettes track smoothly without strobe!
+        let sil_fringe = dist > mom.d_min + max(0.25, mom.d_min * 0.15)
+            && length(mom.closest_mot) > 0.0002
+            && at(history, q).w > 0.0
+            && at(history, q).w < mom.d_min * 1.30;
+        let reproj_dist = if sil_fringe { mom.d_min } else { dist };
+        let reproj_mot = if sil_fringe { mom.closest_mot } else { mot_c.xyz };
 
         let l_cur = at(lens_cur, 0);
         let l_prev = at(lens_prev, 0);
-        let dist = clamp(cur.w, near, far);
         let dir = ray(l_cur, q, ext);
-        let world_p = l_cur.eye + dir * dist;
-        let world_prev = world_p - mot_c.xyz;
+        let world_p = l_cur.eye + dir * reproj_dist;
+        let world_prev = world_p - reproj_mot;
         let prev_proj = project(l_prev, world_prev, ext);
 
         if prev_proj.z <= 0.01
@@ -326,55 +448,55 @@ kernel rt_cinema.taa_resolve_dynamic@1 {
         if hist_raw.w < 0.0 || isnan(hist_raw.x) || isnan(hist_raw.y) || isnan(hist_raw.z) {
             return cur;
         }
+        let hist_k = rt_sample_hist_karis(history, prev_proj.xy, ext, hist_raw);
 
-        // Single-pass 3x3 YCoCg variance box + 3x3 silhouette velocity & reactive dilation!
-        let mom = loop 9 with acc = RtTaaDynMoments { m1: vec3(0.0, 0.0, 0.0), m2: vec3(0.0, 0.0, 0.0), max_dyn: 0.0, max_react: 0.0 } {
-            let k = index();
-            let ox = float((k % 3) - 1);
-            let oy = float((k / 3) - 1);
-            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
-            let nmq = clamp((nq + 0.5) / ext * mot_sz - 0.5, vec2(0.0, 0.0), mot_sz - vec2(1.0, 1.0));
-            let mk = at(motion, nmq);
-            let s_yc = rt_rgb_to_ycocg(rt_karis_in(max(at(current, nq).xyz, vec3(0.0, 0.0, 0.0))));
-            RtTaaDynMoments {
-                m1: acc.m1 + s_yc,
-                m2: acc.m2 + s_yc * s_yc,
-                max_dyn: max(acc.max_dyn, length(mk.xyz)),
-                max_react: max(acc.max_react, mk.w)
-            }
-        };
-        let mean = mom.m1 / 9.0;
-        let var = max(mom.m2 / 9.0 - mean * mean, vec3(0.0, 0.0, 0.0));
-        let sigma = vec3(sqrt(var.x), sqrt(var.y), sqrt(var.z));
-
-        // Combine camera pixel motion with dilated dynamic-object world velocity (m/frame -> px equivalent)
+        // Distinguish true camera pan (`cam_px`) from tracked skinned animation (`dyn_px`).
         let cam_px = length(prev_proj.xy - (q + 0.5));
-        let dyn_px = mom.max_dyn * (ext.y * 0.45 / max(dist, 0.75));
-        let total_px = max(cam_px, dyn_px);
-        let motion_f = smoothstep(0.18, 3.8, total_px);
-        let dyn_f = smoothstep(0.35, 3.5, dyn_px);
+        let self_dyn_px = length(reproj_mot) * (ext.y * 0.45 / max(reproj_dist, 0.75));
+        let dil_dyn_px = mom.max_dyn * (ext.y * 0.45 / max(mom.d_min, 0.75));
+        let total_px = max(cam_px, dil_dyn_px);
+
+        // Smooth tracked idle/walk motion (`< 1.8 px/frame`) stays calm so all 8 Halton
+        // sub-pixel phases converge into silky hair strands, lace, gold filigree & arm edges!
+        let cam_mov = smoothstep(0.35, 4.5, cam_px);
+        let fast_dyn = smoothstep(1.8, 6.5, max(self_dyn_px, dil_dyn_px));
+        let motion_f = max(cam_mov, fast_dyn * 0.72);
+
+        // Only true high-reactive VFX (`>= 0.25`: splashes, blades, fire, sparks) force high
+        // alpha; subtle hero/hair masks (`0.06..0.18`) keep full 8-sample temporal AA!
         let react = clamp(max(mot_c.w, mom.max_react * 0.60), 0.0, 1.0);
+        let react_vfx = smoothstep(0.22, 0.55, react) * react;
 
-        // Depth disocclusion: camera/dilated-velocity gated globally, plus near-field foreground
-        // uncovering (`hist_raw.w < dist`) so fast-whipping blades & limbs leave zero dark trails
-        // even when jumping >10 px/frame on a stationary camera (zero impact on far-horizon sky!).
-        let depth_jump = abs(hist_raw.w - dist) / max(dist, 0.5);
-        let fg_uncover = smoothstep(0.16, 0.34, (dist - hist_raw.w) / max(dist, 0.5))
+        // 3x3 depth-envelope disocclusion:
+        //   - Halton sub-pixel jitter across stationary or gently breathing hair/arm silhouettes
+        //     keeps `hist_raw.w` INSIDE `[d_min, d_max]` -> ZERO 60Hz silhouette strobe!
+        //   - Fast-swinging blades, limbs & sprinting cloaks move the ENTIRE 3x3 neighborhood
+        //     past (`d_min >> hist_raw.w` or `hist_raw.w >> d_max`) -> instant Frame-1 flush!
+        let depth_outside = max(max(mom.d_min - hist_raw.w, hist_raw.w - mom.d_max), 0.0);
+        let depth_jump = depth_outside / max(dist, 0.5);
+        let fg_uncover = smoothstep(0.16, 0.34, (mom.d_min - hist_raw.w) / max(mom.d_min, 0.5))
             * (1.0 - smoothstep(14.0, 26.0, hist_raw.w));
-        let disocc = max(smoothstep(0.12, 0.34, depth_jump) * smoothstep(0.14, 1.15, total_px), fg_uncover);
+        let fg_cover = smoothstep(0.16, 0.34, (hist_raw.w - mom.d_max) / max(hist_raw.w, 0.5))
+            * (1.0 - smoothstep(14.0, 26.0, mom.d_max))
+            * smoothstep(0.15, 0.75, total_px);
+        let fg_edge = max(fg_uncover, fg_cover);
+        let disocc = max(smoothstep(0.14, 0.36, depth_jump) * smoothstep(0.25, 1.5, total_px), fg_edge);
 
-        let box_gamma = mix(gamma_still, gamma_moving, max(motion_f, max(dyn_f, max(react, fg_uncover))));
+        let box_gamma = mix(gamma_still, gamma_moving, max(motion_f, max(react_vfx, fg_edge)));
         let box_min = mean - sigma * box_gamma;
         let box_max = mean + sigma * box_gamma;
 
         let cur_yc = rt_rgb_to_ycocg(rt_karis_in(max(cur.xyz, vec3(0.0, 0.0, 0.0))));
-        let hist_yc = clamp(rt_rgb_to_ycocg(rt_karis_in(max(hist_raw.xyz, vec3(0.0, 0.0, 0.0)))), box_min, box_max);
+        let hist_yc_raw = rt_rgb_to_ycocg(hist_k);
+        let hist_yc = clamp(hist_yc_raw, box_min, box_max);
+        let fast_move = smoothstep(1.2, 4.0, total_px);
+        let clamp_flush = smoothstep(0.04, 0.16, length(hist_yc - hist_yc_raw)) * fast_move;
 
-        let alpha_base = mix(alpha_still, alpha_moving, motion_f) + disocc * 0.85 + dyn_f * 0.36;
-        let alpha = clamp(max(alpha_base, react * 0.88), alpha_still, 1.0);
+        let alpha_base = mix(alpha_still, alpha_moving, motion_f) + disocc * 0.90 + clamp_flush * 0.42;
+        let alpha = clamp(max(alpha_base, react_vfx * 0.88), alpha_still, 1.0);
         let blended = rt_ycocg_to_rgb(mix(hist_yc, cur_yc, alpha));
         let resolved = max(rt_karis_out(blended), vec3(0.0, 0.0, 0.0));
-        let next_dist = mix(hist_raw.w, dist, clamp(alpha * 2.0 + motion_f + dyn_f, 0.25, 1.0));
+        let next_dist = mix(hist_raw.w, dist, clamp(alpha * 2.0 + motion_f + disocc, 0.20, 1.0));
         return vec4(resolved, next_dist);
     }
 }

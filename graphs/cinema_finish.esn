@@ -13,6 +13,7 @@ input taa_state: Rows<RtTaaState>;
 param near: Float = 0.08;
 param far: Float = 265.0;
 param exposure: Float = 1.12;
+param local_exposure: Float = 0.0;
 param bloom_threshold: Float = 2.0;
 param bloom_amount: Float = 0.16;
 param dof_near: Float = 2.0;
@@ -28,6 +29,8 @@ param grain: Float = 0.007;
 param encode_srgb: Int = 0;
 param tone_mode: Int = 0;
 param toe_power: Float = 1.0;
+param fxaa_subpixel: Float = 0.24;
+param fxaa_mode: Int = 1;
 
 node clean_hdr: rt_cinema.sanitize_hdr@1 {
     source <- hdr;
@@ -41,9 +44,9 @@ node cur_lens: rt_cinema.same_lens@1 {
     domain = 1;
 }
 
-node taa_init: rt_cinema.taa_init_like@1 {
-    like <- hdr;
-    domain = size(like);
+// Static Frame-0 placeholder (`0.000 ms/frame` after Frame 0).
+node taa_init: rt_cinema.taa_init@1 {
+    domain = vec2(4, 4);
 }
 
 node taa_hdr: rt_cinema.taa_resolve@1 {
@@ -57,31 +60,45 @@ node taa_hdr: rt_cinema.taa_resolve@1 {
     domain = size(current);
 }
 
-node half_dof: image.shrink@1 {
+node half_dof: rt_cinema.dof_down@1 {
     source <- taa_hdr.result;
-    domain = max(min(ceil(size(source) / 2), vec2(640, 400)), vec2(1, 1));
+    dof_strength = dof_strength;
+    domain = max(min(ceil(size(source) * 0.375), vec2(480, 270)) * min(ceil(dof_strength), 1), vec2(17, 16));
 }
 node soft_dof: graph "image.entpkg/graphs/blur.esn" {
     source <- half_dof.result;
-    sigma = 3.4;
+    sigma = 2.55;
 }
 
 node bright: rt_cinema.bright_pass@1 {
     source <- taa_hdr.result;
     threshold = bloom_threshold;
     far = far;
-    domain = max(min(ceil(size(source) / 2), vec2(640, 400)), vec2(1, 1));
+    domain = max(min(ceil(size(source) * 0.375), vec2(480, 270)) * min(ceil(bloom_amount), 1), vec2(17, 16));
 }
 node bloom: graph "image.entpkg/graphs/blur.esn" {
     source <- bright.result;
-    sigma = 3.2;
+    sigma = 2.40;
 }
 
-node graded: rt_cinema.cinema_grade@1 {
+node loc_ev_raw: rt_cinema.local_luma@1 {
+    source <- taa_hdr.result;
+    exposure = exposure;
+    far = far;
+    domain = max(min(ceil(size(source) / 10), vec2(96, 54)) * min(ceil(local_exposure), 1), vec2(17, 16));
+}
+node loc_ev_blur: graph "image.entpkg/graphs/blur.esn" {
+    source <- loc_ev_raw.result;
+    sigma = 4.0;
+}
+
+node graded: rt_cinema.cinema_grade_le@1 {
     hdr <- taa_hdr.result;
     soft_dof <- soft_dof.result;
     bloom <- bloom.result;
+    local_luma <- loc_ev_blur.result;
     exposure = exposure;
+    local_exposure = local_exposure;
     bloom_amount = bloom_amount;
     dof_near = dof_near;
     dof_far = dof_far;
@@ -100,9 +117,11 @@ node graded: rt_cinema.cinema_grade@1 {
     domain = size(hdr);
 }
 
-node final_view: image.fxaa@1 {
+node final_view: rt_cinema.fxaa_adaptive@1 {
     image <- graded.result;
-    subpixel = 0.28;
+    state <- taa_state;
+    subpixel = fxaa_subpixel;
+    mode = fxaa_mode;
     domain = size(image);
 }
 

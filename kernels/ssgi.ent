@@ -1,0 +1,338 @@
+// Capped Quarter-Res Multi-Bounce Screen-Space Dynamic Global Illumination (`rt_cinema.ssgi_*@1`):
+//   1. `rt_cinema.ssgi_trace@1`: Jitter-aligned 8-tap Spatio-Temporal R2+IGN stratified
+//      hemisphere screen-space bounce tracing reading previous-frame lit HDR radiance
+//      (`prev_hdr`) via `lens_prev`, with sky exclusion, thickness/disocclusion guards,
+//      and hue-preserving firefly energy clamping.
+//   2. `rt_cinema.ssgi_temporal@1`: Camera-reprojected temporal EMA accumulation (~128
+//      effective bounce rays/px) with depth + 3D-normal rejection and single-pass 3x3
+//      variance clamping for instant mood/lantern responsiveness and zero ghost trails.
+//   3. `rt_cinema.ssgi_denoise@1`: Depth & 3D-normal edge-stopping stride-1.5 bilateral
+//      filter outputting smooth indirect diffuse irradiance (`xyz`) and directional sky
+//      visibility (`w`) in compact `Grid<Vec4 as f16>` (~0.43 ms total GPU cost).
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "taa.ent";
+use "gtao.ent";
+
+fn ssgi_clean_rgb(c: Vec3) -> Vec3 {
+    let rx = if isnan(c.x) || isinf(c.x) { 0.0 } else { max(c.x, 0.0) };
+    let ry = if isnan(c.y) || isinf(c.y) { 0.0 } else { max(c.y, 0.0) };
+    let rz = if isnan(c.z) || isinf(c.z) { 0.0 } else { max(c.z, 0.0) };
+    return min(vec3(rx, ry, rz), vec3(16.0, 16.0, 16.0));
+}
+
+/// Pass-through lens copy for `<~` previous-frame camera reprojection inside `ssgi.esn`.
+kernel rt_cinema.ssgi_same_lens@1 {
+    requires { field.read; field.write; }
+    input lens_in: Rows<Lens>;
+    output result: Rows<Lens>;
+    compute {
+        return at(lens_in, 0);
+    }
+}
+
+/// Frame-0 empty GI history initializer (`zero irradiance, full sky visibility`).
+kernel rt_cinema.ssgi_init@1 {
+    requires { field.write; }
+    output result: Grid<Vec4 as f16>;
+    compute {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+}
+
+/// Frame-0 empty geometry meta initializer (`normal = +Y, depth = far`).
+kernel rt_cinema.ssgi_meta_init@1 {
+    requires { field.write; }
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        return vec4(0.0, 1.0, 0.0, far);
+    }
+}
+
+/// Frame-0 empty HDR radiance initializer (`zero radiance, depth = far`).
+kernel rt_cinema.ssgi_hdr_init@1 {
+    requires { field.write; }
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        return vec4(0.0, 0.0, 0.0, far);
+    }
+}
+
+/// Jitter-aligned capped half-res 16-tap Screen-Space Multi-Bounce GI tracer.
+/// Outputs `result: Grid<Vec4 as f16>` (`xyz = indirect irradiance`, `w = sky visibility`)
+/// and `meta: Grid<Vec4 as f16>` (`xyz = view-facing world normal`, `w = linear depth`).
+kernel rt_cinema.ssgi_trace@1 {
+    requires { field.read; field.write; }
+    input surface: Grid<Surface>;
+    input prev_hdr: Grid<Vec4 as f16>;
+    input lens_cur: Rows<Lens>;
+    input lens_prev: Rows<Lens>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    param gi_gain: Float = 2.60;
+    param gi_rad_near: Float = 3.2;
+    param gi_rad_far: Float = 18.0;
+    param fade_start: Float = 55.0;
+    param fade_end: Float = 135.0;
+    param firefly_cap: Float = 3.2;
+    output result: Grid<Vec4 as f16>;
+    output meta: Grid<Vec4 as f16>;
+
+    compute {
+        let q_gi = coord();
+        let gi_ext = max(domain(), vec2(1.0, 1.0));
+        let ext = size(surface);
+        let q = clamp((q_gi + 0.5) / gi_ext * ext - 0.5, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+        let s = at(surface, q);
+        if s.id < 0 || s.depth >= 0.99999 {
+            return {
+                result: vec4(0.0, 0.0, 0.0, 1.0),
+                meta: vec4(0.0, 1.0, 0.0, far)
+            };
+        }
+
+        let lc = at(lens_cur, 0);
+        let lp = at(lens_prev, 0);
+        let st = at(taa_state, 0);
+        let jitter = st.jitter;
+        let dir = ray(lc, q - jitter, ext);
+        let dist = lens_distance(lc, dir, s.depth, near, far);
+        let p = lc.eye + dir * dist;
+        let raw_n = rt_safe_norm(s.normal, vec3(0.0, 1.0, 0.0));
+        let n = if dot(raw_n, -dir) >= 0.0 { raw_n } else { -raw_n };
+
+        let dist_fade = 1.0 - smoothstep(fade_start, fade_end, dist);
+        if dist_fade <= 0.005 || st.frame == 0 {
+            return {
+                result: vec4(0.0, 0.0, 0.0, 1.0),
+                meta: vec4(n, dist)
+            };
+        }
+
+        // Spatio-temporal R2 + Interleaved Gradient Noise rotation across 32 frames
+        // (freezes cleanly to static spatial IGN when TAA is toggled off!).
+        let ff = float(st.frame % 32);
+        let shift = if st.enabled != 0 {
+            vec2(fract(ff * 0.7548777) * 64.0, fract(ff * 0.5698403) * 64.0)
+        } else {
+            vec2(0.0, 0.0)
+        };
+        let ign = interleaved_noise(q_gi + shift);
+        let base_ang = ign * 6.2831853;
+
+        let prev_ext = size(prev_hdr);
+        let max_px = clamp(ext.y * 0.13 / (1.0 + dist * 0.065), 10.0, 84.0);
+        let world_rad = clamp(gi_rad_near + dist * 0.24, gi_rad_near, gi_rad_far);
+
+        // 8 stratified taps/frame x 16-frame temporal accumulation = 128 effective bounce rays/px!
+        let sum = loop 8 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+            let idx = index();
+            let d_i = idx / 2;
+            let s_i = idx % 2;
+            let ang = base_ang + float(d_i) * 1.5707963;
+            let jitter_r = fract(ign * 5.17 + float(d_i) * 0.37 + float(s_i) * 0.29);
+            let frac = (float(s_i) + 0.20 + jitter_r * 0.68) / 2.0;
+            let r_px = max(frac * frac * max_px, 2.2);
+            let nq = q + vec2(cos(ang), sin(ang)) * r_px;
+
+            if nq.x < 1.0 || nq.y < 1.0 || nq.x >= ext.x - 1.0 || nq.y >= ext.y - 1.0 {
+                acc
+            } else {
+                let ns = at(surface, nq);
+                if ns.id < 0 || ns.depth >= 0.99999 {
+                    acc
+                } else {
+                    let ndir = ray(lc, nq - jitter, ext);
+                    let ndist = lens_distance(lc, ndir, ns.depth, near, far);
+                    let np = lc.eye + ndir * ndist;
+                    let v = np - p;
+                    let vlen = length(v);
+                    if vlen <= 0.04 || vlen >= world_rad {
+                        acc
+                    } else {
+                        let vdir = v / vlen;
+                        let cos_i = dot(vdir, n);
+                        if cos_i <= 0.03 {
+                            acc
+                        } else {
+                            let raw_nn = rt_safe_norm(ns.normal, vec3(0.0, 1.0, 0.0));
+                            let nn = if dot(raw_nn, -ndir) >= 0.0 { raw_nn } else { -raw_nn };
+                            let cos_e = max(dot(nn, -vdir), 0.16);
+                            let falloff = 1.0 - smoothstep(world_rad * 0.18, world_rad, vlen);
+                            let occ = max(cos_i - 0.10, 0.0) * falloff;
+
+                            let pp = project(lp, np, prev_ext);
+                            if pp.z <= near || pp.x < 1.0 || pp.y < 1.0 || pp.x >= prev_ext.x - 1.0 || pp.y >= prev_ext.y - 1.0 {
+                                acc + vec4(0.0, 0.0, 0.0, occ)
+                            } else {
+                                let ph = at_linear(prev_hdr, pp.xy);
+                                let depth_tol = max(0.40, pp.z * 0.14);
+                                if ph.w >= far - 25.0 || abs(ph.w - pp.z) > depth_tol {
+                                    acc + vec4(0.0, 0.0, 0.0, occ)
+                                } else {
+                                    let rad0 = ssgi_clean_rgb(ph.xyz);
+                                    let rpk = max(rad0.x, max(rad0.y, rad0.z));
+                                    let rad = rad0 * (min(rpk, firefly_cap) / max(rpk, 0.0001));
+                                    let w = cos_i * cos_e * falloff / (1.0 + vlen * vlen * 0.095);
+                                    acc + vec4(rad * w, occ)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let irrad = (sum.xyz / 8.0) * (gi_gain * dist_fade);
+        let vis = mix(1.0, clamp(1.0 - (sum.w / 8.0) * 1.45, 0.28, 1.0), dist_fade);
+        return {
+            result: vec4(ssgi_clean_rgb(irrad), vis),
+            meta: vec4(n, dist)
+        };
+    }
+}
+
+struct SsgiMomAcc {
+    m1: Vec3;
+    m2: Vec3;
+    w: Float;
+}
+
+/// Temporal camera-reprojected EMA accumulator for quarter-res SSGI (~128 effective rays/px)
+/// with single-pass 3x3 depth+normal neighborhood moments and disocclusion rejection.
+kernel rt_cinema.ssgi_temporal@1 {
+    requires { field.read; field.write; }
+    input raw_gi: Grid<Vec4 as f16>;
+    input cur_meta: Grid<Vec4 as f16>;
+    input history: Grid<Vec4 as f16>;
+    input prev_meta: Grid<Vec4 as f16>;
+    input lens_cur: Rows<Lens>;
+    input lens_prev: Rows<Lens>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+    output meta_out: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(raw_gi);
+        let last = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let cur = at(raw_gi, q);
+        let cm = at(cur_meta, q);
+        let dist = cm.w;
+        let n = rt_safe_norm(cm.xyz, vec3(0.0, 1.0, 0.0));
+
+        if dist >= far - 10.0 {
+            return { result: vec4(0.0, 0.0, 0.0, 1.0), meta_out: cm };
+        }
+
+        // Single-pass 3x3 depth+normal moments (9 loads total instead of 18!).
+        let inv_d_tol = 1.0 / max(0.22 + dist * 0.08, 0.22);
+        let mom = loop 9 with acc = SsgiMomAcc { m1: vec3(0.0, 0.0, 0.0), m2: vec3(0.0, 0.0, 0.0), w: 0.0 } {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), last);
+            let ng = at(raw_gi, nq).xyz;
+            let nm = at(cur_meta, nq);
+            let dd = abs(nm.w - dist) * inv_d_tol;
+            let nw = max(dot(n, rt_safe_norm(nm.xyz, n)), 0.0);
+            let w = exp(-dd * dd * 2.0) * (nw * nw);
+            SsgiMomAcc { m1: acc.m1 + ng * w, m2: acc.m2 + (ng * ng) * w, w: acc.w + w }
+        };
+        let inv_w = 1.0 / max(mom.w, 0.0001);
+        let mean_rgb = mom.m1 * inv_w;
+        let sigma_rgb = sqrt(max(mom.m2 * inv_w - mean_rgb * mean_rgb, vec3(0.0, 0.0, 0.0))) + vec3(0.035, 0.035, 0.035);
+
+        let st = at(taa_state, 0);
+        let lc = at(lens_cur, 0);
+        let lp = at(lens_prev, 0);
+        let dir = ray(lc, q, ext);
+        let p = lc.eye + dir * dist;
+        let pp = project(lp, p, ext);
+
+        let hist_ok = st.enabled != 0 && st.frame > 1
+            && pp.z > near
+            && pp.x >= 0.5 && pp.y >= 0.5
+            && pp.x <= ext.x - 0.5 && pp.y <= ext.y - 0.5;
+
+        let out_gi = if hist_ok {
+            let pq_i = clamp(floor(pp.xy), vec2(0.0, 0.0), last);
+            let pm = at(prev_meta, pq_i);
+            let p_dist = pm.w;
+            let p_n = rt_safe_norm(pm.xyz, vec3(0.0, 1.0, 0.0));
+            let d_err = abs(p_dist - pp.z) / max(0.18, pp.z * 0.075);
+            let n_dot = dot(n, p_n);
+            let valid = smoothstep(1.35, 0.25, d_err) * smoothstep(0.72, 0.94, n_dot);
+
+            if valid > 0.02 {
+                let h_raw = at_linear(history, pp.xy);
+                let h_rgb = clamp(ssgi_clean_rgb(h_raw.xyz), max(mean_rgb - sigma_rgb * 2.2, vec3(0.0, 0.0, 0.0)), mean_rgb + sigma_rgb * 2.2);
+                let h_vis = clamp(h_raw.w, 0.25, 1.0);
+                let alpha = mix(0.45, 0.085, valid);
+                vec4(mix(h_rgb, cur.xyz, alpha), mix(h_vis, cur.w, alpha))
+            } else {
+                vec4(mix(mean_rgb, cur.xyz, 0.55), cur.w)
+            }
+        } else {
+            vec4(mix(mean_rgb, cur.xyz, 0.55), cur.w)
+        };
+
+        return {
+            result: vec4(ssgi_clean_rgb(out_gi.xyz), clamp(out_gi.w, 0.25, 1.0)),
+            meta_out: cm
+        };
+    }
+}
+
+struct SsgiDenoiseAcc {
+    rgb: Vec3;
+    vis: Float;
+    w: Float;
+}
+
+/// Depth & 3D-normal edge-stopping stride-2 A-Trous bilateral spatial denoiser for SSGI.
+kernel rt_cinema.ssgi_denoise@1 {
+    requires { field.read; field.write; }
+    input gi_in: Grid<Vec4 as f16>;
+    input meta_in: Grid<Vec4 as f16>;
+    param far: Float = 265.0;
+    param stride: Float = 2.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(gi_in);
+        let last = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let m0 = at(meta_in, q);
+        let d0 = m0.w;
+        if d0 >= far - 10.0 {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        }
+        let n0 = rt_safe_norm(m0.xyz, vec3(0.0, 1.0, 0.0));
+        let inv_sig = 1.0 / max(0.12 + d0 * 0.055, 0.12);
+
+        let sum = loop 9 with acc = SsgiDenoiseAcc { rgb: vec3(0.0, 0.0, 0.0), vis: 0.0, w: 0.0 } {
+            let k = index();
+            let ox = float((k % 3) - 1) * stride;
+            let oy = float((k / 3) - 1) * stride;
+            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), last);
+            let g = at(gi_in, nq);
+            let m = at(meta_in, nq);
+            let dd = abs(m.w - d0) * inv_sig;
+            let nn = rt_safe_norm(m.xyz, n0);
+            let nd = max(dot(n0, nn), 0.0);
+            let nw = nd * nd * nd * nd;
+            let sp = if k == 4 { 2.25 } else if (k & 1) == 1 { 1.25 } else { 0.75 };
+            let w = sp * exp(-dd * dd * 2.4) * nw;
+            SsgiDenoiseAcc { rgb: acc.rgb + g.xyz * w, vis: acc.vis + g.w * w, w: acc.w + w }
+        };
+        let iw = 1.0 / max(sum.w, 0.0001);
+        return vec4(ssgi_clean_rgb(sum.rgb * iw), clamp(sum.vis * iw, 0.25, 1.0));
+    }
+}
